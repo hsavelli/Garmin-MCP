@@ -20,7 +20,7 @@ A Model Context Protocol server that provides seamless integration with Garmin C
 
 1. Clone this repository:
 ```bash
-git clone https://github.com/yourusername/Garmin-MCP.git
+git clone https://github.com/hsavelli/Garmin-MCP.git
 cd Garmin-MCP
 ```
 
