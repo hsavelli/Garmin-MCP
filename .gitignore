@@ -179,3 +179,14 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# MCP specific
+mcp_debug/
+
+# Config files with credentials
+config.json
+credentials.json
+*_config.json
+
+# macOS
+.DS_Store
