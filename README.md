@@ -29,6 +29,9 @@ cd Garmin-MCP
 pip install garminconnect mcp
 ```
 
+Note: in some instances you might need to use the command pip3 instead. 
+
+
 ## Configuration
 
 ### For Claude Desktop
@@ -36,18 +39,21 @@ pip install garminconnect mcp
 Add the following to your Claude Desktop configuration file:
 
 **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
+
 **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
 
 ```json
 {
   "mcpServers": {
     "garmin": {
-      "command": "python",
+      "command": "python", 
       "args": ["/path/to/garmin_mcp.py"]
     }
   }
 }
 ```
+
+Note: in some instances you might need to use the command python3 instead. 
 
 ## Usage
 
