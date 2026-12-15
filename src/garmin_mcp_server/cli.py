@@ -4,7 +4,9 @@ import argparse
 import getpass
 import os
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 from garminconnect import (
     Garmin,
@@ -42,7 +44,7 @@ def login(settings: Settings) -> None:
     """Log in to Garmin Connect and save the session."""
     if not sys.stdin.isatty():
         raise CommandError("Run login yourself in a terminal: it asks for your password.")
-    token_file(settings)  # complain about an unusable location before asking for a password
+    _check_writable(token_file(settings).parent)  # before asking for a password
     # The library would resume the old session from here instead of logging in.
     os.environ.pop("GARMINTOKENS", None)
 
@@ -78,6 +80,18 @@ def login(settings: Settings) -> None:
     print(f"Connected as {api.get_full_name() or 'your Garmin account'}.")
     print(f"The session is saved in {token_file(settings)}. Keep that file private.")
     print("Restart your MCP client if it was already running and asked for a login.")
+
+
+def _check_writable(folder: Path) -> None:
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=folder):
+            pass
+    except OSError as exc:
+        raise CommandError(
+            f"The session cannot be saved in {folder}: {exc.strerror}. Choose another folder with "
+            "GARMINTOKENS."
+        ) from None
 
 
 def _enter_code(resume: Callable[[str], object]) -> None:

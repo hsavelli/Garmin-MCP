@@ -11,7 +11,7 @@ from .conftest import TODAY, Assistant, FakeGarmin, Reply, Request, ToolFailed
 SEARCH = "/activitylist-service/activities/search/activities"
 TYPES = "/activity-service/activity/activityTypes"
 ACTIVITY = "/activity-service/activity/1"
-GEAR = "0123456789abcdef0123456789abcdef"
+GEAR = "01234567-89ab-cdef-0123-456789abcdef"
 
 RUN = {
     "activityId": 1,
@@ -85,7 +85,7 @@ def test_list_is_readable_and_private(assistant: Assistant, fake: FakeGarmin) ->
         "calories": 640,
         "avg_hr": 148.0,
         "training_load": 120,
-        "pace_per_km": "4:55",
+        "pace_per_km": "5:00",
     }
     assert ride["avg_speed_kmh"] == 30.0
     assert "pace_per_km" not in ride
@@ -223,6 +223,8 @@ def test_samples_by_name_with_units(assistant: Assistant, fake: FakeGarmin) -> N
 
     with pytest.raises(ToolFailed, match=r"directPower.*Available: directHeartRate"):
         assistant.call("get_activity_timeseries", activity_id=1, metrics=["directPower"])
+    with pytest.raises(ToolFailed, match="unless include_gps is true"):
+        assistant.call("get_activity_timeseries", activity_id=1, metrics=["directLatitude"])
 
 
 def test_export_is_private_and_stays_in_its_folder(
@@ -303,3 +305,55 @@ def test_missing_gear_is_not_reported_as_maybe_saved(
     """The library wraps this 404 in an error without a status."""
     with pytest.raises(ToolFailed, match="Garmin has nothing here"):
         assistant.call("set_activity_gear", activity_id=1, gear_uuid=GEAR)
+
+
+def test_missing_sections_do_not_hide_the_activity(assistant: Assistant, fake: FakeGarmin) -> None:
+    fake.on("GET", ACTIVITY, {"activityId": 1, "summaryDTO": {"distance": 5000}})
+    fake.on("GET", f"{ACTIVITY}/weather", Reply(404))
+
+    found = assistant.call("get_activity_details", activity_id=1, include=["weather"])
+
+    assert found["summary"] == {"distance": 5000}
+    assert "nothing here" in found["weather"]["unavailable"]
+
+
+def test_manual_activity_somewhere_else(assistant: Assistant, fake: FakeGarmin) -> None:
+    fake.on("POST", "/activity-service/activity", {"activityId": 77})
+    activity = {"name": "Run", "activity_type": "running", "duration_minutes": 30}
+
+    assistant.call("create_manual_activity", **activity, time_zone="Asia/Tokyo")
+
+    (request,) = fake.changes()
+    assert request.body["timeZoneUnitDTO"] == {"unitKey": "Asia/Tokyo"}
+    assert request.body["summaryDTO"]["startTimeLocal"] == "2026-03-11T10:00:00.000"
+    for wrong in ("Mars/Olympus", "../../etc/passwd"):
+        with pytest.raises(ToolFailed, match="is not a time zone"):
+            assistant.call("create_manual_activity", **activity, time_zone=wrong)
+
+
+def test_manual_activity_is_not_filed_under_a_guessed_time_zone(
+    assistant: Assistant, fake: FakeGarmin
+) -> None:
+    fake.on("GET", "/userprofile-service/userprofile/personal-information", {})
+    with pytest.raises(ToolFailed, match="Ask the user and give time_zone"):
+        assistant.call(
+            "create_manual_activity", name="Run", activity_type="running", duration_minutes=30
+        )
+    assert fake.changes() == []
+
+
+@pytest.mark.parametrize("given", [GEAR, GEAR.replace("-", "")])
+def test_gear_ids_are_written_as_each_address_expects(
+    assistant: Assistant, fake: FakeGarmin, given: str
+) -> None:
+    """Garmin's newer addresses list gear with dashes, the older ones without."""
+    fake.default = {}
+    assistant.call("get_gear", gear_uuid=given)
+    assistant.call("set_activity_gear", activity_id=1, gear_uuid=given)
+
+    plain = GEAR.replace("-", "")
+    assert {request.path for request in fake.requests if "/gear-service" in request.path} == {
+        f"/gear-service/gear/v2/{GEAR}",
+        f"/gear-service/gear/stats/{plain}",
+        f"/gear-service/gear/link/{plain}/activity/1",
+    }

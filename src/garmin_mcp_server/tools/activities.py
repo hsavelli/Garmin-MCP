@@ -5,9 +5,10 @@ import difflib
 import os
 import secrets
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 import anyio.to_thread
 from garminconnect import Garmin, parse_activity_detail_metrics
@@ -15,8 +16,8 @@ from pydantic import Field
 
 from ..client import Call, GarminClient
 from ..errors import InvalidRequestError, NoDataError
-from ..shaping import compact, pick, table
-from ..toolbox import EndDate, ItemId, Limit, LocalTime, Offset, StartDate, Toolbox
+from ..shaping import compact, is_location, pick, table
+from ..toolbox import EndDate, ItemId, Limit, LocalTime, Offset, StartDate, Toolbox, gear_ids
 
 _ROOT_ACTIVITY_TYPE = 17  # "all", the parent of every top-level type
 MAX_COUNTED = 3000
@@ -62,7 +63,6 @@ def summarize(activity: dict[str, Any]) -> dict[str, Any]:
     kind = (activity.get("activityType") or {}).get("typeKey") or ""
     distance = activity.get("distance") or 0
     duration = activity.get("duration") or 0
-    moving = activity.get("movingDuration") or duration
     summary: dict[str, Any] = {
         "id": activity.get("activityId"),
         "name": activity.get("activityName"),
@@ -83,12 +83,12 @@ def summarize(activity: dict[str, Any]) -> dict[str, Any]:
         "favorite": activity.get("favorite") or None,
         "personal_record": activity.get("pr") or None,
     }
-    if distance and moving:
+    if distance and duration:
         if any(word in kind for word in _ON_FOOT):
-            minutes, seconds = divmod(round(moving / (distance / 1000)), 60)
+            minutes, seconds = divmod(round(duration / (distance / 1000)), 60)
             summary["pace_per_km"] = f"{minutes}:{seconds:02d}"
         else:
-            summary["avg_speed_kmh"] = round(distance / moving * 3.6, 1)
+            summary["avg_speed_kmh"] = round(distance / duration * 3.6, 1)
     return {name: value for name, value in summary.items() if value not in (None, "")}
 
 
@@ -157,6 +157,19 @@ def _add_up(activities: list[dict[str, Any]]) -> dict[str, Any]:
         "calories": round(total("calories")),
         "training_load": round(total("activityTrainingLoad")),
     }
+
+
+def _zone(name: str | None) -> ZoneInfo:
+    if not name:
+        raise InvalidRequestError(
+            "Garmin did not say which time zone the user is in. Ask the user and give time_zone."
+        )
+    try:
+        return ZoneInfo(name)
+    except (OSError, ValueError, LookupError):
+        raise InvalidRequestError(
+            f"{name!r} is not a time zone. Use a name such as Europe/Paris."
+        ) from None
 
 
 class ActivityTypes:
@@ -273,12 +286,13 @@ def register(toolbox: Toolbox) -> None:
         ] = False,
     ) -> Any:
         """Return everything about one activity: totals, training effect, running dynamics,
-        and the sections asked for."""
+        and the sections asked for. Garmin does not say in which unit the weights in
+        exercise_sets are; values in the thousands are grams."""
         item = str(activity_id)
         activity = await garmin.call(lambda api: api.get_activity(item))
         if not activity or not isinstance(activity, dict):
             raise NoDataError(f"Garmin returned nothing for activity {item}")
-        extra = await garmin.gather({name: _section(name, item) for name in include})
+        extra = await garmin.gather({name: _section(name, item) for name in include}, optional=True)
         result = {
             **pick(activity, ("activityId", "activityName", "description", "locationName")),
             "type": (activity.get("activityTypeDTO") or {}).get("typeKey"),
@@ -327,6 +341,11 @@ def register(toolbox: Toolbox) -> None:
             return {"activityId": activity_id, "samples": "No samples recorded"}
         if metrics:
             unknown = [name for name in metrics if name not in available]
+            if not include_gps and any(is_location(name) for name in unknown):
+                raise InvalidRequestError(
+                    "Coordinates are left out unless include_gps is true. Available without "
+                    f"them: {', '.join(available)}"
+                )
             if unknown:
                 raise InvalidRequestError(
                     f"Not recorded in this activity: {', '.join(unknown)}. "
@@ -442,16 +461,25 @@ def register(toolbox: Toolbox) -> None:
             Field(description="Local start as YYYY-MM-DDTHH:MM. Leave out for one that just ended"),
         ] = None,
         distance_km: Annotated[float, Field(ge=0, le=5000)] = 0,
+        time_zone: Annotated[
+            str | None,
+            Field(
+                max_length=60,
+                description="Where it took place, for example Europe/Paris. Defaults to the "
+                "time zone in the Garmin profile",
+            ),
+        ] = None,
     ) -> Any:
         """Add an activity that was not recorded on a device. It is created as private."""
         found = await types.find(activity_type)
+        zone = _zone(time_zone or await garmin.call(lambda api: api.get_user_timezone()))
 
         def create(api: Garmin) -> Any:
-            just_ended = api.now() - timedelta(minutes=duration_minutes)
-            start = f"{start_time}:00"[:19] if start_time else f"{just_ended:%Y-%m-%dT%H:%M:%S}"
+            just_ended = api.now().astimezone(zone) - timedelta(minutes=duration_minutes)
+            start = datetime.fromisoformat(start_time) if start_time else just_ended
             return api.create_manual_activity(
-                f"{start}.000",
-                api.get_user_timezone() or "UTC",
+                f"{start:%Y-%m-%dT%H:%M:%S}.000",
+                zone.key,
                 found["typeKey"],
                 distance_km,
                 duration_minutes,
@@ -464,16 +492,17 @@ def register(toolbox: Toolbox) -> None:
     async def set_activity_gear(
         activity_id: Annotated[ItemId, Field(description="The id from list_activities")],
         gear_uuid: Annotated[
-            str, Field(pattern=r"^[0-9a-fA-F-]{32,36}$", description="The uuid from get_gear")
+            str, Field(min_length=32, max_length=36, description="The uuid from get_gear")
         ],
         linked: Annotated[bool, Field(description="False removes the gear from it")] = True,
     ) -> Any:
         """Record which shoes, bike or other gear was used for an activity."""
+        _, gear = gear_ids(gear_uuid)
         await garmin.call(
             lambda api: (
-                api.add_gear_to_activity(gear_uuid, activity_id)
+                api.add_gear_to_activity(gear, activity_id)
                 if linked
-                else api.remove_gear_from_activity(gear_uuid, activity_id)
+                else api.remove_gear_from_activity(gear, activity_id)
             ),
             write=True,
         )

@@ -18,7 +18,8 @@ from garminconnect.workout import (
 from garminconnect.workout import BaseWorkout as GarminWorkout
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..errors import GarminMcpError, InvalidRequestError
+from ..client import GarminClient
+from ..errors import GarminMcpError, InvalidRequestError, NoDataError
 from ..shaping import compact, pick
 from ..toolbox import Day, EndDate, ItemId, Limit, Offset, StartDate, Toolbox
 
@@ -320,6 +321,25 @@ def _muscles() -> list[str]:
     return sorted({muscle for item in exercises.EXERCISES for muscle in item["primary_muscles"]})
 
 
+def _sport_key(name: str) -> str:
+    key = name.strip().lower().replace(" ", "_")
+    return {"strength": "strength_training", "cardio": "cardio_training"}.get(key, key)
+
+
+async def _last_synced_device(garmin: GarminClient) -> int:
+    try:
+        found = await garmin.call(lambda api: api.get_device_last_used())
+    except NoDataError:
+        found = None
+    device = found.get("userDeviceId") if isinstance(found, dict) else None
+    if not device:
+        raise InvalidRequestError(
+            "Garmin does not say which device synced last. Choose one from get_devices and give "
+            "its device_id."
+        )
+    return int(device)
+
+
 def register(toolbox: Toolbox) -> None:
     garmin = toolbox.garmin
 
@@ -334,7 +354,7 @@ def register(toolbox: Toolbox) -> None:
         """List saved workouts. These are plans, not recorded activities."""
         found = await garmin.call(
             lambda api: api.get_workouts(
-                offset, limit, sport_type_keys=[sport.strip().lower()] if sport else None
+                offset, limit, sport_type_keys=[_sport_key(sport)] if sport else None
             )
         )
         found = found or []
@@ -489,8 +509,9 @@ def register(toolbox: Toolbox) -> None:
         ] = None,
     ) -> Any:
         """Queue a saved workout for a watch without scheduling it."""
-        await garmin.call(lambda api: api.push_workout_to_device(workout_id, device_id), write=True)
-        return {"queued": workout_id, "note": "It arrives at the next sync"}
+        device = device_id or await _last_synced_device(garmin)
+        await garmin.call(lambda api: api.push_workout_to_device(workout_id, device), write=True)
+        return {"queued": workout_id, "deviceId": device, "note": "It arrives at the next sync"}
 
     @toolbox.destroy("Replace workout")
     async def replace_workout(

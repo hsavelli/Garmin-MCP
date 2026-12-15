@@ -14,6 +14,7 @@ from .shaping import compact, grams_to_kg, to_json
 from .tools.activities import summarize
 
 _SAMPLES = 96  # one per quarter of an hour
+_BADGES = 50  # people collect hundreds, and a resource cannot be asked for less
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,12 @@ def _last_activity(api: Garmin, _day: str) -> Any:
 
 def _body_composition(api: Garmin, day: str) -> Any:
     return grams_to_kg(api.get_latest_weight(day))
+
+
+def _newest_badges(api: Garmin, _day: str) -> Any:
+    badges = api.get_earned_badges() or []
+    newest = sorted(badges, key=lambda badge: str(badge.get("badgeEarnedDate")), reverse=True)
+    return {"total": len(badges), "newest": newest[:_BADGES]} if badges else None
 
 
 def _solar(api: Garmin, day: str) -> Any:
@@ -149,8 +156,8 @@ VIEWS = (
     View(
         "garmin://badges/earned",
         "Earned badges",
-        "Badges earned so far",
-        lambda api, day: api.get_earned_badges(),
+        f"The {_BADGES} badges earned last",
+        _newest_badges,
     ),
     View(
         "garmin://device/info",

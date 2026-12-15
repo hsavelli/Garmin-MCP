@@ -59,6 +59,8 @@ class FakeGarmin:
     def __init__(self) -> None:
         self.requests: list[Request] = []
         self.default: Any = Reply(404, {"message": "Not in this fake"})
+        self.renewal: Any = Reply(400, {"error": "invalid_grant"})
+        self.renewals = 0
         self._answers: dict[tuple[str, str], Any] = {}
         self.on("GET", "/userprofile-service/socialProfile", {"displayName": "abc-123"})
         self.on(
@@ -114,14 +116,25 @@ class FakeGarmin:
             raise answer
         reply = answer if isinstance(answer, Reply) else Reply(body=answer)
 
-        response = requests.Response()
-        response.status_code = reply.status
-        response.url = prepared.url or ""
-        response.headers.update(reply.headers)
-        response._content = (
-            reply.body if isinstance(reply.body, bytes) else json.dumps(reply.body).encode()
-        )
-        return response
+        return _response(reply, prepared.url or "")
+
+    def renew(self, url: str, **_: Any) -> requests.Response:
+        """Answer a request to exchange the refresh token for a new access token."""
+        self.renewals += 1
+        if isinstance(self.renewal, Exception):
+            raise self.renewal
+        return _response(self.renewal, url)
+
+
+def _response(reply: Reply, url: str) -> requests.Response:
+    response = requests.Response()
+    response.status_code = reply.status
+    response.url = url
+    response.headers.update(reply.headers)
+    response._content = (
+        reply.body if isinstance(reply.body, bytes) else json.dumps(reply.body).encode()
+    )
+    return response
 
 
 def write_tokens(folder: Path, name: str = "first") -> Path:
@@ -189,6 +202,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeGarmin:
 
     monkeypatch.setattr(HTTPAdapter, "send", send)
     monkeypatch.setattr("curl_cffi.requests.Session.request", no_login)
+    monkeypatch.setattr("garminconnect.client.cffi_requests.post", garmin.renew)
     monkeypatch.setattr("time.sleep", lambda _: None)
     for name in [name for name in os.environ if name.startswith("GARMIN")]:
         monkeypatch.delenv(name)

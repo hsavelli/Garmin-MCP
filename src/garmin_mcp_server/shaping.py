@@ -19,6 +19,9 @@ _ACCOUNT_KEYS = frozenset(
         "userid",
         "userpk",
         "userprofileid",
+        "profileid",
+        "playerprofileid",
+        "owneruserprofileid",
         "userprofilepk",
         "userprofilenumber",
         "userdailysummaryid",
@@ -62,7 +65,9 @@ _SERIES_KEYS = frozenset(
 _GRAM_FIELDS = frozenset({"weight", "boneMass", "muscleMass"})
 
 
-def _is_location(key: str) -> bool:
+def is_location(name: str) -> bool:
+    """Tell whether a field holds coordinates."""
+    key = name.lower()
     return key in _LOCATION_KEYS or any(part in key for part in _LOCATION_PARTS)
 
 
@@ -94,7 +99,7 @@ def compact(value: Any, *, max_points: int = 0, locations: bool = False, key: st
             folded = str(name).lower()
             if item is None or folded in _ACCOUNT_KEYS:
                 continue
-            if not locations and _is_location(folded):
+            if not locations and is_location(folded):
                 continue
             item = compact(item, max_points=max_points, locations=locations, key=folded)
             if item not in ({}, [], ""):

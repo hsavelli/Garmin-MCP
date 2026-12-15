@@ -8,7 +8,7 @@ from pydantic import Field
 
 from ..errors import NoDataError
 from ..shaping import compact, grams_to_kg, pick
-from ..toolbox import Day, ItemId, Limit, Offset, Toolbox
+from ..toolbox import Day, ItemId, Limit, Offset, Toolbox, gear_ids
 
 AchievementKind = Literal[
     "personal_records",
@@ -19,9 +19,10 @@ AchievementKind = Literal[
     "past_goals",
     "badge_challenges",
     "open_badge_challenges",
-    "group_challenges",
+    "active_group_challenges",
+    "past_group_challenges",
 ]
-# Each takes a zero-based offset and a limit; Garmin itself counts from one here.
+# Each takes a zero-based offset and a limit. Garmin counts badge challenges from one.
 _ACHIEVEMENTS: dict[str, Callable[[Garmin, int, int], Any]] = {
     "personal_records": lambda api, offset, limit: _page(api.get_personal_record(), offset, limit),
     "earned_badges": lambda api, offset, limit: _page(api.get_earned_badges(), offset, limit),
@@ -41,7 +42,10 @@ _ACHIEVEMENTS: dict[str, Callable[[Garmin, int, int], Any]] = {
     "open_badge_challenges": lambda api, offset, limit: api.get_available_badge_challenges(
         offset + 1, limit
     ),
-    "group_challenges": lambda api, offset, limit: api.get_adhoc_challenges(offset + 1, limit),
+    "active_group_challenges": lambda api, offset, limit: _page(
+        api.get_active_adhoc_challenges(), offset, limit
+    ),
+    "past_group_challenges": lambda api, offset, limit: api.get_adhoc_challenges(offset, limit),
 }
 
 
@@ -110,7 +114,8 @@ def register(toolbox: Toolbox) -> None:
         gear_uuid: Annotated[
             str | None,
             Field(
-                pattern=r"^[0-9a-fA-F-]{32,36}$",
+                min_length=32,
+                max_length=36,
                 description="Give one to get its totals instead of the list",
             ),
         ] = None,
@@ -120,14 +125,15 @@ def register(toolbox: Toolbox) -> None:
         """List shoes, bikes and other gear, or return the totals (distance, number of
         activities) of one piece."""
         if gear_uuid:
-            return compact(
-                await garmin.gather(
-                    {
-                        "gear": lambda api: api.get_gear_details(gear_uuid),
-                        "totals": lambda api: api.get_gear_stats(gear_uuid),
-                    }
-                )
+            newer, older = gear_ids(gear_uuid)
+            details = await garmin.gather(
+                {
+                    "gear": lambda api: api.get_gear_details(newer),
+                    # The library answers with nothing if Garmin does not know this gear.
+                    "totals": lambda api: api.get_gear_stats(older) or {"unavailable": "No totals"},
+                }
             )
+            return compact(details)
         found = await garmin.call(lambda api: api.get_gear_list(offset, limit)) or []
         return {
             "next_offset": offset + limit if len(found) == limit else None,

@@ -270,3 +270,17 @@ def test_find_exercises_by_muscle_and_equipment(assistant: Assistant) -> None:
     assert all("CHEST" in item["primary_muscles"] for item in found["exercises"])
     with pytest.raises(ToolFailed, match=r"Unknown muscle 'wings'.*CHEST"):
         assistant.call("find_exercises", muscle="wings")
+
+
+def test_sending_needs_a_device_if_none_has_synced(assistant: Assistant, fake: FakeGarmin) -> None:
+    fake.on("GET", f"{UPLOAD}/55", {"workoutId": 55, "workoutName": "Easy"})
+    with pytest.raises(ToolFailed, match="give its device_id"):
+        assistant.call("send_workout_to_device", workout_id=55)
+    assert fake.changes() == []
+
+
+def test_library_accepts_everyday_sport_names(assistant: Assistant, fake: FakeGarmin) -> None:
+    fake.on("GET", "/workout-service/workouts", [])
+    assistant.call("get_workouts", sport="Strength")
+    (request,) = fake.asked("/workout-service/workouts")
+    assert request.param("sportTypeKey") == "strength_training"

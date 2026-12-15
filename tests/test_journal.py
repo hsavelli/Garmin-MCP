@@ -135,6 +135,25 @@ def test_habits_with_their_ids(assistant: Assistant, fake: FakeGarmin) -> None:
     assert request.body["logStatus"] == "YES"
 
 
+def test_an_untracked_habit_comes_with_a_warning(assistant: Assistant, fake: FakeGarmin) -> None:
+    fake.on(
+        "GET",
+        "/lifestylelogging-service/behaviours",
+        [{"behaviourId": 1, "tracked": True}, {"behaviourId": 2, "tracked": False}],
+    )
+    fake.on("PUT", "/lifestylelogging-service/dailyLog", Reply(204))
+
+    assert "note" not in assistant.call("log_lifestyle_behavior", behavior_id=1)
+    assert "does not track" in assistant.call("log_lifestyle_behavior", behavior_id=2)["note"]
+
+
+def test_a_refused_upload_is_not_reported_as_logged(assistant: Assistant, fake: FakeGarmin) -> None:
+    failure = {"messages": [{"code": 202, "content": "Duplicate Activity."}]}
+    fake.on("POST", "/upload-service/upload", {"detailedImportResult": {"failures": [failure]}})
+    with pytest.raises(ToolFailed, match="did not store this: Duplicate Activity"):
+        assistant.call("log_weight", weight=70, body_fat_percent=14)
+
+
 def test_missing_upload_consent_is_explained(assistant: Assistant, fake: FakeGarmin) -> None:
     fake.on("POST", WEIGHT, Reply(412, {"reasonCode": 2, "message": "consent"}))
     with pytest.raises(ToolFailed, match="has not agreed to data uploads"):

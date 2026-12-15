@@ -127,3 +127,32 @@ def test_resource_errors_say_how_to_log_in(assistant: Assistant, settings: Setti
     (settings.token_store / "garmin_tokens.json").unlink()
     with pytest.raises(Exception, match="garmin-mcp login"):
         assistant.read("garmin://stats/daily")
+
+
+def test_group_challenges_that_are_running_and_finished(
+    assistant: Assistant, fake: FakeGarmin
+) -> None:
+    challenges = "/adhocchallenge-service/adHocChallenge"
+    fake.on("GET", f"{challenges}/nonCompleted", [{"name": "March steps"}])
+    fake.on("GET", f"{challenges}/historical", [{"name": "February steps"}])
+
+    active = assistant.call("get_achievements", kind="active_group_challenges")
+    past = assistant.call("get_achievements", kind="past_group_challenges")
+
+    assert active["data"] == {"total": 1, "items": [{"name": "March steps"}]}
+    assert past["data"] == [{"name": "February steps"}]
+    assert fake.asked(f"{challenges}/historical")[0].param("start") == "0"
+
+
+def test_badges_resource_keeps_to_the_newest(assistant: Assistant, fake: FakeGarmin) -> None:
+    fake.on(
+        "GET",
+        "/badge-service/badge/earned",
+        [
+            {"badgeId": number, "badgeEarnedDate": f"20{number // 12:02d}-{number % 12 + 1:02d}-01"}
+            for number in range(300)
+        ],
+    )
+    found = assistant.read("garmin://badges/earned")
+    assert found["total"] == 300
+    assert [badge["badgeId"] for badge in found["newest"]] == list(range(299, 249, -1))

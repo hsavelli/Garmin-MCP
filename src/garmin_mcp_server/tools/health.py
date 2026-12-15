@@ -8,7 +8,7 @@ from garminconnect import Garmin
 from pydantic import Field
 
 from ..client import CHUNK_DAYS
-from ..shaping import compact, grams_to_kg
+from ..shaping import compact, grams_to_kg, table
 from ..toolbox import Day, EndDate, StartDate, Toolbox
 
 MAX_DAYS = 366
@@ -219,9 +219,9 @@ def register(toolbox: Toolbox) -> None:
         start_date: StartDate = None,
         end_date: EndDate = None,
     ) -> Any:
-        """Return one value (or a few) per day over up to a year. Covers the last 7 days by
-        default. Use daily_summary for several basics at once. Days without data are missing
-        from the result."""
+        """Return one value (or a few) per day over up to a year, as a table. Covers the last 7
+        days by default. Use daily_summary for several basics at once. Days without data are
+        missing from the result."""
         first, last = await garmin.date_range(
             start_date, end_date, default_days=7, max_days=MAX_DAYS
         )
@@ -233,12 +233,13 @@ def register(toolbox: Toolbox) -> None:
             rows = [{name: row[name] for name in row if metric.keep(name)} for row in rows]
         if data_type == "body_composition":
             rows = [grams_to_kg(row) for row in rows]
+        rows = [row for row in compact(rows) if row not in ({}, [])]
         return {
             "data_type": data_type,
             "start_date": first.isoformat(),
             "end_date": last.isoformat(),
             "count": len(rows),
-            "data": compact(rows),
+            "data": table(rows) or "No data in this range",
         }
 
     @toolbox.read("Menstrual cycle and pregnancy")

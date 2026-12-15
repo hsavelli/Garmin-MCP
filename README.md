@@ -101,7 +101,7 @@ Tools above your access level are not offered to the assistant at all.
 | Tool | Returns |
 | --- | --- |
 | `get_training_overview` | Training status, load, readiness, VO2 max, race predictions |
-| `get_training_data_range` | The history of 19 metrics, including endurance and hill score, FTP, power curve, lactate threshold, running tolerance and running economy |
+| `get_training_data_range` | The history of 19 metrics for up to a year, including endurance and hill score, FTP, power curve, lactate threshold, running tolerance and running economy. A year of training readiness is too much for one answer and has to be read in parts |
 | `get_profile`, `get_one_rep_maxes` | Body measurements, heart rate and power zones, strength maxes |
 
 **Activities**
@@ -171,7 +171,9 @@ as unavailable.
 - Failed lookups are retried. A change that Garmin does not confirm is not: the assistant is told to
   check whether it was saved, so that nothing is recorded twice.
 - A renewed session is saved, so you should rarely have to log in again. Several clients can share it.
-- "Today" follows the time zone in your Garmin profile.
+- "Today" follows the time zone in your Garmin profile, or that of your computer while Garmin does
+  not say.
+- A short outage while the session is being renewed is not mistaken for a lost login.
 
 ## Upgrading from version 1
 

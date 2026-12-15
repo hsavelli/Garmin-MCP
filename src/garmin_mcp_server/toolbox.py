@@ -4,6 +4,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from functools import wraps
 from typing import Annotated, Any
+from uuid import UUID
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -12,7 +13,7 @@ from pydantic import Field
 
 from .client import GarminClient
 from .config import Access
-from .errors import GarminMcpError
+from .errors import GarminMcpError, InvalidRequestError
 from .shaping import to_json
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,15 @@ LocalTime = Annotated[
 ItemId = Annotated[int, Field(gt=0)]
 Limit = Annotated[int, Field(ge=1, le=100, description="How many to return")]
 Offset = Annotated[int, Field(ge=0, description="How many to skip; see next_offset in the result")]
+
+
+def gear_ids(value: str) -> tuple[str, str]:
+    """Return a gear id as Garmin's newer addresses write it, and as the older ones do."""
+    try:
+        uuid = UUID(value)
+    except ValueError:
+        raise InvalidRequestError(f"{value!r} is not a uuid from get_gear") from None
+    return str(uuid), uuid.hex
 
 
 class Toolbox:

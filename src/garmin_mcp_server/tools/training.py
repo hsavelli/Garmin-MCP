@@ -9,7 +9,7 @@ from pydantic import Field
 
 from ..client import CHUNK_DAYS
 from ..errors import InvalidRequestError
-from ..shaping import compact
+from ..shaping import compact, table
 from ..toolbox import Day, EndDate, StartDate, Toolbox
 
 MAX_DAYS = 365  # Garmin refuses longer race prediction ranges
@@ -179,7 +179,10 @@ def register(toolbox: Toolbox) -> None:
         ] = None,
     ) -> Any:
         """Return the history of a performance metric over up to a year. Covers the last 28
-        days by default. Many metrics need a compatible watch and stay empty without one."""
+        days by default. Many metrics need a compatible watch and stay empty without one.
+        Read training_readiness in parts of at most four months.
+        Garmin does not say in which unit the weights in strength_totals are; a maxWeight in
+        the thousands means grams, and then totalVolume is in grams too."""
         metric = TRAINING_METRICS[data_type]
         chosen_aggregation = _choose("aggregation", data_type, aggregation, metric.aggregations)
         chosen_sport = _choose("sport", data_type, sport, metric.sports)
@@ -194,12 +197,13 @@ def register(toolbox: Toolbox) -> None:
             last,
             chunk_days=metric.chunk_days,
         )
+        rows = [row for row in compact(rows, max_points=100) if row not in ({}, [])]
         result = {
             "data_type": data_type,
             "start_date": first.isoformat(),
             "end_date": last.isoformat(),
             "aggregation": chosen_aggregation,
-            "data": compact(rows, max_points=100) or "No data in this range",
+            "data": (table(rows) if len(rows) > 1 else rows) or "No data in this range",
         }
         if chosen_sport:
             result["sport"] = chosen_sport

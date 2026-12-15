@@ -1,8 +1,11 @@
 """Daily health and trends."""
 
+from datetime import date, timedelta
 from typing import Any
 
 import pytest
+
+from garmin_mcp_server.tools.health import _SUMMARY_FIELDS
 
 from .conftest import TODAY, Assistant, FakeGarmin, Reply, Request, ToolFailed
 
@@ -94,9 +97,10 @@ def test_weight_is_reported_in_kilograms(assistant: Assistant, fake: FakeGarmin)
 
     found = assistant.call("get_health_data_range", data_type="body_composition")
 
-    assert found["data"] == [
-        {"calendarDate": TODAY, "weightKg": 71.45, "bodyFat": 14.2, "samplePk": 9}
-    ]
+    assert found["data"] == {
+        "columns": ["calendarDate", "weightKg", "bodyFat", "samplePk"],
+        "rows": [[TODAY, 71.45, 14.2, 9]],
+    }
 
 
 def test_summaries_keep_the_basics_of_every_day(assistant: Assistant, fake: FakeGarmin) -> None:
@@ -119,19 +123,53 @@ def test_summaries_keep_the_basics_of_every_day(assistant: Assistant, fake: Fake
         start_date="2026-02-01",
         end_date="2026-03-10",
     )
-    assert found["data"] == [
-        {"calendarDate": "2026-02-01", "totalSteps": 5, "averageSpo2": 96},
-        {"calendarDate": "2026-03-01", "totalSteps": 5, "averageSpo2": 96},
-    ]
+    assert found["data"] == {
+        "columns": ["calendarDate", "totalSteps", "averageSpo2"],
+        "rows": [["2026-02-01", 5, 96], ["2026-03-01", 5, 96]],
+    }
 
     oxygen = assistant.call("get_health_data_range", data_type="spo2", start_date=TODAY)
-    assert oxygen["data"] == [{"calendarDate": TODAY, "averageSpo2": 96}]
+    assert oxygen["data"] == {"columns": ["calendarDate", "averageSpo2"], "rows": [[TODAY, 96]]}
 
 
 def test_an_unexpected_wrapper_does_not_lose_data(assistant: Assistant, fake: FakeGarmin) -> None:
     fake.on("GET", WEIGHT, {"somethingNew": [{"weight": 70000.0}]})
     found = assistant.call("get_health_data_range", data_type="body_composition")
-    assert found["data"] == [{"somethingNew": [{"weight": 70000.0}]}]
+    assert found["data"] == {"columns": ["somethingNew"], "rows": [[[{"weight": 70000.0}]]]}
+
+
+def test_a_year_of_full_days_fits_in_one_answer(assistant: Assistant, fake: FakeGarmin) -> None:
+    def answer(request: Request) -> dict[str, Any]:
+        first = date.fromisoformat(request.param("startDate") or "")
+        last = date.fromisoformat(request.param("endDate") or "")
+        return {
+            "data": [
+                {
+                    **dict.fromkeys(_SUMMARY_FIELDS, 12345.0),
+                    "averageSpo2": 95.0,
+                    "lowestSpo2": 88.0,
+                    "avgWakingRespirationValue": 14.0,
+                    "highestRespirationValue": 21.0,
+                    "lowestRespirationValue": 9.0,
+                    "calendarDate": (first + timedelta(days=number)).isoformat(),
+                }
+                for number in range((last - first).days + 1)
+            ]
+        }
+
+    fake.on("GET", SUMMARIES, answer)
+    found = assistant.call(
+        "get_health_data_range", data_type="daily_summary", start_date="2025-03-10"
+    )
+    assert found["count"] == len(found["data"]["rows"]) == 366
+
+
+def test_empty_training_answers_are_reported_as_no_data(
+    assistant: Assistant, fake: FakeGarmin
+) -> None:
+    fake.default = []
+    found = assistant.call("get_training_data_range", data_type="lactate_threshold")
+    assert found["data"] == "No data in this range"
 
 
 @pytest.mark.parametrize(

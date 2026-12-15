@@ -9,15 +9,17 @@ process refreshed. It never handles a password; see ``cli.py`` for logging in.
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Callable, Mapping
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 import anyio.to_thread
-from garminconnect import Garmin
+from garminconnect import Garmin, GarminConnectAuthenticationError
 from garminconnect.client import token_file_path
 
 from .config import Settings
@@ -26,7 +28,9 @@ from .errors import (
     GarminMcpError,
     InvalidRequestError,
     LoginRequiredError,
+    NoDataError,
     RateLimitedError,
+    UpstreamError,
     translate,
 )
 
@@ -35,12 +39,64 @@ logger = logging.getLogger(__name__)
 MAX_CONCURRENT_REQUESTS = 4
 FIRST_COOLDOWN_S = 60.0
 MAX_COOLDOWN_S = 15 * 60.0
+# Garmin may ask for a longer pause than we would choose, but not for an endless one.
+MAX_RETRY_AFTER_S = 24 * 3600.0
+# How long to work with this computer's time zone before asking Garmin again.
+TIME_ZONE_RETRY_S = 60.0
 # How long to remember that the saved tokens were refused, unless the file changes.
 REJECTION_MEMORY_S = 5 * 60.0
 # Garmin rejects longer ranges on its per-day statistics endpoints.
 CHUNK_DAYS = 28
 
 type Call[T] = Callable[[Garmin], T]
+
+
+class Session(Garmin):
+    """The library's client, plus the reason why renewing the session last failed.
+
+    The access token is renewed with a longer-lived one when it runs out. If that fails the
+    library goes on with the old token, and all that is left to see is Garmin refusing it.
+    That looks like a lost login, even if the renewal only met a short outage.
+    """
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(**options)
+        self._renewal_error: Exception | None = None
+        renew = self.client._refresh_di_token
+
+        def watched() -> None:
+            self._renewal_error = None
+            try:
+                renew()
+            except Exception as exc:
+                self._renewal_error = exc
+                raise
+
+        self.client._refresh_di_token = watched  # type: ignore[method-assign]
+
+    def run[T](self, fn: Callable[[Garmin], T]) -> T:
+        """Call ``fn``, and explain a refused session by the renewal if that was the cause."""
+        try:
+            return fn(self)
+        except Exception as exc:
+            if isinstance(translate(exc), LoginRequiredError):
+                self._raise_if_renewal_can_still_work()
+            raise
+
+    def _raise_if_renewal_can_still_work(self) -> None:
+        error = self._renewal_error
+        if error is None:
+            return  # nothing was renewed, or it worked and the new token is refused as well
+        if isinstance(error, GarminConnectAuthenticationError):
+            status = re.search(r"failed: (\d{3})$", str(error))
+            if status is None or int(status[1]) in (400, 401, 403):
+                return  # Garmin does not accept the long-lived token either
+            if int(status[1]) == 429:
+                raise RateLimitedError("Garmin is rate limiting this account.") from error
+        raise UpstreamError(
+            "The Garmin session has to be renewed, but Garmin's login service did not answer as "
+            "it should. Nothing was changed. Try again in a minute; there is no need to log in."
+        ) from error
 
 
 def token_file(settings: Settings) -> Path:
@@ -51,15 +107,29 @@ def token_file(settings: Settings) -> Path:
         raise LoginRequiredError(f"The Garmin token location is not safe to use: {exc}") from exc
 
 
-def open_session(settings: Settings) -> Garmin:
+def open_session(settings: Settings) -> Session:
     """Log in from saved tokens. Blocking: runs in a worker thread."""
     path = token_file(settings)
     if not path.is_file():
         raise LoginRequiredError(f"Not connected to Garmin yet. {LOGIN_HINT}")
     _restrict_permissions(path)
-    api = Garmin(is_cn=settings.china, retry_attempts=2, retry_min_wait=0.5, retry_max_wait=5.0)
-    api.login(str(settings.token_store))
+    api = Session(is_cn=settings.china, retry_attempts=2, retry_min_wait=0.5, retry_max_wait=5.0)
+    api.run(lambda _: api.login(str(settings.token_store)))
     return api
+
+
+def load_time_zone(api: Garmin) -> None:
+    """Fetch the time zone of the user's profile, which decides what "today" is.
+
+    The library does this by itself when it first needs the zone, but only once: after a
+    failure, or for a call made while another one is asking, it uses this computer's zone.
+    """
+    info = api.connectapi(
+        f"{api.garmin_connect_personal_information_url}/{quote(api.display_name or '', safe='')}"
+    )
+    zone = info.get("timeZone") if isinstance(info, dict) else None
+    if isinstance(zone, str) and zone:
+        api.time_zone = zone
 
 
 def _restrict_permissions(path: Path) -> None:
@@ -76,13 +146,14 @@ class GarminClient:
         self,
         settings: Settings,
         *,
-        connect: Callable[[Settings], Garmin] = open_session,
+        connect: Callable[[Settings], Session] = open_session,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.settings = settings
         self._connect = connect
         self._clock = clock
-        self._session: Garmin | None = None
+        self._session: Session | None = None
+        self._ask_time_zone_at: float | None = 0.0  # None: Garmin answered
         self._login_lock = anyio.Lock()
         self._limiter = anyio.CapacityLimiter(MAX_CONCURRENT_REQUESTS)
         self._blocked_until = 0.0
@@ -97,19 +168,22 @@ class GarminClient:
         """
         session = await self._get_session()
         try:
-            return await self._run(lambda: fn(session), write=write)
+            return await self._run(lambda: session.run(fn), write=write)
         except LoginRequiredError:
             # A 401 means nothing was processed, so one retry is safe even for a write.
             if not await self._tokens_replaced(session):
                 raise
         session = await self._get_session()
-        return await self._run(lambda: fn(session), write=write)
+        return await self._run(lambda: session.run(fn), write=write)
 
-    async def gather(self, calls: Mapping[str, Call[Any]]) -> dict[str, Any]:
+    async def gather(
+        self, calls: Mapping[str, Call[Any]], *, optional: bool = False
+    ) -> dict[str, Any]:
         """Run several reads at once and return their results by name.
 
         One unavailable section must not hide the others: it is reported in place. Login
-        and rate-limit problems affect everything, so those are raised.
+        and rate-limit problems affect everything, so those are raised. So is a failure of
+        every section, unless they are ``optional`` because the caller has something to show.
         """
         results: dict[str, Any] = {}
         failures: dict[str, GarminMcpError] = {}
@@ -125,7 +199,9 @@ class GarminClient:
                 tasks.start_soon(run, name, fn)
 
         for exc in failures.values():
-            if isinstance(exc, LoginRequiredError | RateLimitedError) or not results:
+            if isinstance(exc, LoginRequiredError | RateLimitedError):
+                raise exc
+            if not results and not optional:
                 raise exc
         return {
             name: results[name] if name in results else {"unavailable": str(failures[name])}
@@ -192,32 +268,48 @@ class GarminClient:
             )
         return first, last
 
-    async def _get_session(self) -> Garmin:
+    async def _get_session(self) -> Session:
         async with self._login_lock:
-            if self._session is not None:
-                return self._session
-            version = _token_version(self.settings)
-            if (
-                self._rejected
-                and self._rejected[0] == version
-                and self._clock() < self._rejected[1]
-            ):
-                raise LoginRequiredError(f"Garmin did not accept the saved session. {LOGIN_HINT}")
-            try:
-                self._session = await self._run(lambda: self._connect(self.settings))
-            except LoginRequiredError:
-                if version is not None:
-                    self._rejected = (version, self._clock() + REJECTION_MEMORY_S)
-                raise
-            self._rejected = None
+            if self._session is None:
+                self._session = await self._open_session()
+                self._ask_time_zone_at = 0.0
+            if self._ask_time_zone_at is not None and self._clock() >= self._ask_time_zone_at:
+                await self._load_time_zone(self._session)
             return self._session
+
+    async def _open_session(self) -> Session:
+        version = _token_version(self.settings)
+        if self._rejected and self._rejected[0] == version and self._clock() < self._rejected[1]:
+            raise LoginRequiredError(f"Garmin did not accept the saved session. {LOGIN_HINT}")
+        try:
+            session = await self._run(lambda: self._connect(self.settings))
+        except LoginRequiredError:
+            if version is not None:
+                self._rejected = (version, self._clock() + REJECTION_MEMORY_S)
+            raise
+        self._rejected = None
+        return session
+
+    async def _load_time_zone(self, session: Session) -> None:
+        """Ask for the time zone before anything else uses the session.
+
+        Most people's computer and watch are in the same zone, so go on without an answer
+        instead of failing everything, and ask again later.
+        """
+        try:
+            await self._run(lambda: session.run(load_time_zone))
+        except NoDataError:
+            pass  # the profile has none
+        except GarminMcpError as exc:
+            logger.warning("Using this computer's time zone for now: %s", exc)
+            self._ask_time_zone_at = self._clock() + TIME_ZONE_RETRY_S
+            return
+        self._ask_time_zone_at = None
 
     async def _run[T](self, fn: Callable[[], T], *, write: bool = False) -> T:
         self._raise_if_cooling_down()
         try:
-            result = await anyio.to_thread.run_sync(
-                fn, limiter=self._limiter, abandon_on_cancel=True
-            )
+            return await anyio.to_thread.run_sync(fn, limiter=self._limiter, abandon_on_cancel=True)
         except Exception as exc:
             error = translate(exc, write=write)
             if isinstance(error, RateLimitedError):
@@ -227,13 +319,14 @@ class GarminClient:
                 raise
             logger.info("Garmin request failed: %s", error)
             raise error from exc
-        self._cooldown = FIRST_COOLDOWN_S
-        return result
 
     def _start_cooldown(self, retry_after: float | None) -> None:
-        if self._clock() < self._blocked_until:
+        since_last = self._clock() - self._blocked_until
+        if since_last < 0:
             return  # another request of the same burst already started the pause
-        wait = min(max(self._cooldown, retry_after or 0.0), MAX_COOLDOWN_S)
+        if since_last > MAX_COOLDOWN_S:
+            self._cooldown = FIRST_COOLDOWN_S
+        wait = max(self._cooldown, min(retry_after or 0.0, MAX_RETRY_AFTER_S))
         self._blocked_until = self._clock() + wait
         self._cooldown = min(self._cooldown * 2, MAX_COOLDOWN_S)
         logger.warning("Garmin is rate limiting this account; pausing for %.0f s", wait)
@@ -247,7 +340,7 @@ class GarminClient:
                 remaining,
             )
 
-    async def _tokens_replaced(self, rejected: Garmin) -> bool:
+    async def _tokens_replaced(self, rejected: Session) -> bool:
         """Drop a rejected session; return whether newer tokens are there to try.
 
         Several MCP clients each run their own copy of this server on one token file.

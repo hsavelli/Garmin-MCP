@@ -137,7 +137,7 @@ def test_login_gives_up_after_three_codes(
     assert cli.main(["login"]) == 1
     assert len(garmin_login.seen) == 4
     assert "did not accept" in capsys.readouterr().err
-    assert not store.exists()
+    assert list(store.iterdir()) == []
 
 
 @pytest.mark.usefixtures("typed")
@@ -170,7 +170,24 @@ def test_a_session_that_cannot_be_saved_is_an_error(
     garmin_login.saveable = False
     assert cli.main(["login"]) == 1
     assert "cannot be saved" in capsys.readouterr().err
-    assert not store.exists()
+    assert list(store.iterdir()) == []
+
+
+@pytest.mark.usefixtures("typed")
+def test_an_unusable_folder_is_noticed_before_asking_for_a_password(
+    garmin_login: Login,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("GARMINTOKENS", str(tmp_path / "file" / "store"))
+    monkeypatch.setattr("getpass.getpass", lambda _: pytest.fail("asked for a password"))
+
+    assert cli.main(["login"]) == 1
+
+    assert "cannot be saved in" in capsys.readouterr().err
+    assert garmin_login.seen == []
 
 
 def test_login_needs_a_terminal(

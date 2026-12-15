@@ -39,6 +39,21 @@ MealName = Annotated[
 ]
 
 
+def _raise_if_refused(upload: Any) -> None:
+    """Garmin can accept a file and report inside the answer that it did not store it."""
+    result = upload.get("detailedImportResult") if isinstance(upload, dict) else None
+    failures = result.get("failures") if isinstance(result, dict) else None
+    if failures:
+        messages = [
+            str(message.get("content") or "")
+            for failure in failures
+            for message in (failure.get("messages") or [])
+        ]
+        raise InvalidRequestError(
+            f"Garmin did not store this: {' '.join(filter(None, messages)) or 'no reason given'}"
+        )
+
+
 async def _meal_id(garmin: GarminClient, day: str, meal: str) -> int:
     """Find a meal by name. Users can rename meals, so Garmin is asked what they are."""
     found = await garmin.call(lambda api: api.get_nutrition_daily_meals(day)) or {}
@@ -139,10 +154,11 @@ def register(toolbox: Toolbox) -> None:
         given = {name: value for name, value in composition.items() if value is not None}
         if given:
             kilograms = weight if unit == "kg" else weight * 0.45359237
-            await garmin.call(
+            answer = await garmin.call(
                 lambda api: api.add_body_composition(measured_at, round(kilograms, 2), **given),
                 write=True,
             )
+            _raise_if_refused(answer)
         else:
             await garmin.call(
                 lambda api: api.add_weigh_in(weight, unit, measured_at or ""), write=True
@@ -263,10 +279,20 @@ def register(toolbox: Toolbox) -> None:
     ) -> Any:
         """Log a habit for a day. This replaces what was logged for it that day."""
         day = (await garmin.day(date)).isoformat()
+        behaviors = await garmin.call(lambda api: api.get_lifestyle_behaviors(day)) or []
+        tracked = any(
+            item.get("behaviourId") == behavior_id and item.get("tracked") for item in behaviors
+        )
         await garmin.call(
             lambda api: api.log_lifestyle_behavior(
                 behavior_id, day, done, amount, sub_type_amounts
             ),
             write=True,
         )
-        return {"behaviourId": behavior_id, "date": day, "done": done}
+        result = {"behaviourId": behavior_id, "date": day, "done": done}
+        if not tracked:
+            result["note"] = (
+                "The user does not track this behavior, so Garmin will not show the entry. They "
+                "can turn it on in the Garmin Connect app."
+            )
+        return result

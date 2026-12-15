@@ -27,6 +27,7 @@ STEPS = "/usersummary-service/stats/steps/daily"
 DEVICES = "/device-service/deviceregistration/devices"
 PROFILE = "/userprofile-service/socialProfile"
 WEIGHT = "/weight-service/user-weight"
+ZONE = "/userprofile-service/userprofile/personal-information"
 
 
 class Clock:
@@ -165,6 +166,71 @@ def test_401_with_unchanged_tokens_asks_for_a_login(
         portal.call(garmin.call, lambda api: api.get_devices())
 
 
+class Expiry:
+    """Garmin refuses the first access token, until the session is renewed."""
+
+    def __init__(self, fake: FakeGarmin, settings: Settings) -> None:
+        self.path = settings.token_store / "garmin_tokens.json"
+        self.old = json.loads(self.path.read_text())["di_token"]
+        self.over = False
+        for path, answer in ((PROFILE, {"displayName": "abc"}), (DEVICES, [{"deviceId": 1}])):
+            fake.on("GET", path, lambda request, answer=answer: self._answer(request, answer))
+
+    def _answer(self, request: Request, answer: Any) -> Any:
+        return Reply(401) if self.over and self.old in request.authorization else answer
+
+
+RENEWED = Reply(body={"access_token": "renewed", "refresh_token": "next"})
+
+
+@pytest.mark.parametrize("running", [True, False], ids=["while running", "at the start"])
+@pytest.mark.parametrize(
+    ("outage", "error", "pause"),
+    [
+        (Reply(503), UpstreamError, 1),
+        (requests.ConnectionError("no route"), UpstreamError, 1),
+        (Reply(429), RateLimitedError, 61),
+    ],
+    ids=["503", "network", "429"],
+)
+def test_an_outage_while_renewing_is_not_a_lost_login(
+    portal: BlockingPortal,
+    garmin: GarminClient,
+    settings: Settings,
+    fake: FakeGarmin,
+    clock: Clock,
+    outage: Any,
+    error: type[Exception],
+    pause: float,
+    running: bool,
+) -> None:
+    expiry = Expiry(fake, settings)
+    if running:
+        portal.call(garmin.call, lambda api: api.get_devices())
+    expiry.over = True
+    fake.renewal = outage
+    with pytest.raises(error):
+        portal.call(garmin.call, lambda api: api.get_devices())
+
+    fake.renewal = RENEWED
+    clock.now += pause
+    assert portal.call(garmin.call, lambda api: api.get_devices()) == [{"deviceId": 1}]
+    assert json.loads(expiry.path.read_text())["di_token"] == "renewed"
+
+
+def test_a_refused_renewal_asks_for_a_login(
+    portal: BlockingPortal, garmin: GarminClient, settings: Settings, fake: FakeGarmin
+) -> None:
+    Expiry(fake, settings).over = True
+    with pytest.raises(LoginRequiredError):
+        portal.call(garmin.call, lambda api: api.get_devices())
+    asked = fake.renewals
+
+    with pytest.raises(LoginRequiredError):
+        portal.call(garmin.call, lambda api: api.get_devices())
+    assert fake.renewals == asked
+
+
 # --- rate limits and failures -------------------------------------------------------------
 
 
@@ -227,6 +293,37 @@ def test_retry_after_header_is_respected(
     fake.on("GET", DEVICES, Reply(429, headers={"Retry-After": "300"}))
     with pytest.raises(RateLimitedError, match="Wait 301 seconds"):
         portal.call(garmin.call, lambda api: api.get_devices())
+
+
+def test_a_long_retry_after_is_respected(
+    portal: BlockingPortal, garmin: GarminClient, fake: FakeGarmin, clock: Clock
+) -> None:
+    fake.on("GET", DEVICES, Reply(429, headers={"Retry-After": "3600"}))
+    with pytest.raises(RateLimitedError):
+        portal.call(garmin.call, lambda api: api.get_devices())
+    sent = len(fake.requests)
+
+    clock.now += 3500
+    with pytest.raises(RateLimitedError):
+        portal.call(garmin.call, lambda api: api.get_devices())
+    assert len(fake.requests) == sent
+
+
+def test_a_success_in_between_does_not_shorten_the_pauses(
+    portal: BlockingPortal, garmin: GarminClient, fake: FakeGarmin, clock: Clock
+) -> None:
+    fake.on("GET", DEVICES, Reply(429))
+    fake.on("GET", "/goal-service", [])
+    waits = []
+    for pause in (0, 0, 0, 3600):
+        clock.now += pause
+        portal.call(garmin.call, lambda api: api.get_goals())
+        with pytest.raises(RateLimitedError) as caught:
+            portal.call(garmin.call, lambda api: api.get_devices())
+        waits.append(caught.value.retry_after)
+        clock.now += caught.value.retry_after or 0
+
+    assert waits == [60, 120, 240, 60]
 
 
 def test_reads_survive_a_short_outage(
@@ -392,6 +489,49 @@ def test_today_is_the_day_in_the_garmin_time_zone(
         days.append(portal.call(GarminClient(settings).day, "today"))
 
     assert days[0] < days[1]
+
+
+def test_simultaneous_first_calls_agree_on_the_time_zone(
+    portal: BlockingPortal, garmin: GarminClient, fake: FakeGarmin
+) -> None:
+    """The library hands out this computer's zone while another call is still asking."""
+    started = threading.Event()
+
+    def answer(_: Request) -> dict[str, str]:
+        started.wait(0.2)
+        return {"timeZone": "Pacific/Kiritimati"}
+
+    fake.on("GET", ZONE, answer)
+    zones = portal.call(
+        garmin.gather, {str(number): lambda api: str(api.now().tzinfo) for number in range(4)}
+    )
+    assert set(zones.values()) == {"Pacific/Kiritimati"}
+    assert len(fake.asked(ZONE)) == 1
+
+
+def test_the_time_zone_is_asked_for_again_after_an_outage(
+    portal: BlockingPortal, garmin: GarminClient, fake: FakeGarmin, clock: Clock
+) -> None:
+    fake.on("GET", ZONE, Reply(503))
+    assert portal.call(garmin.call, lambda api: api.get_user_timezone()) is None
+    asked = len(fake.asked(ZONE))
+    portal.call(garmin.call, lambda api: api.get_user_timezone())
+    assert len(fake.asked(ZONE)) == asked
+
+    fake.on("GET", ZONE, {"timeZone": "Asia/Tokyo"})
+    clock.now += 61
+    assert portal.call(garmin.call, lambda api: api.get_user_timezone()) == "Asia/Tokyo"
+
+
+def test_a_profile_without_a_time_zone_is_asked_only_once(
+    portal: BlockingPortal, garmin: GarminClient, fake: FakeGarmin, clock: Clock
+) -> None:
+    fake.on("GET", ZONE, {})
+    fake.on("GET", DEVICES, [])
+    for _ in range(3):
+        portal.call(garmin.call, lambda api: api.get_devices())
+        clock.now += 600
+    assert len(fake.asked(ZONE)) == 1
 
 
 @pytest.mark.parametrize(
