@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "garmin-mcp-server"
+version = "2.0.0"
+description = "Model Context Protocol server for Garmin Connect health, fitness and training data"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Henrique Savelli" }]
+keywords = ["garmin", "garmin-connect", "mcp", "model-context-protocol", "fitness", "health"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+# Both libraries have shipped breaking rewrites, so stay inside the series this
+# server is written against. uv.lock / requirements.txt pin the exact versions.
+dependencies = [
+    "garminconnect>=0.3.22,<0.4",
+    "mcp>=2.3,<3",
+    "pydantic>=2.12,<3",
+]
+
+[project.urls]
+Repository = "https://github.com/hsavelli/Garmin-MCP"
+
+[project.scripts]
+garmin-mcp = "garmin_mcp_server.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.18",
+    "pip-audit>=2.9",
+    "pytest>=8.4",
+    "ruff>=0.14",
+    "types-requests>=2.32",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/garmin_mcp_server"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE", "garmin_mcp.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers"
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "C4", "RUF", "SIM", "PTH", "T20", "RET"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106", "S603"]
+"src/garmin_mcp_server/cli.py" = ["T20"]
+# Has to run on old Python versions to say that they are too old.
+"garmin_mcp.py" = ["PTH", "UP"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests"]
+mypy_path = "src"

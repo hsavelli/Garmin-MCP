@@ -193,3 +193,11 @@ credentials.json
 
 # Claude Code local settings
 .claude/
+
+# Garmin sessions and exported activities. Never commit these.
+garmin_tokens.json
+.garminconnect/
+garmin-exports/
+*.fit
+*.gpx
+*.tcx
